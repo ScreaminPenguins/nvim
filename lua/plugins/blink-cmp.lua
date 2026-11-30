@@ -12,10 +12,11 @@ require("blink.cmp").setup({
   sources = {
     per_filetype = {
       lua = { inherit_defaults = true, "lazydev" },
-      -- vim-dadbod-completion: table/column completion in DB buffers.
-      sql = { inherit_defaults = true, "dadbod" },
-      mysql = { inherit_defaults = true, "dadbod" },
-      plsql = { inherit_defaults = true, "dadbod" },
+      -- vim-dadbod-completion: table/column completion in DB buffers;
+      -- dbfuncs: the connected server's functions with argument snippets.
+      sql = { inherit_defaults = true, "dadbod", "dbfuncs" },
+      mysql = { inherit_defaults = true, "dadbod", "dbfuncs" },
+      plsql = { inherit_defaults = true, "dadbod", "dbfuncs" },
     },
     providers = {
       lazydev = {
@@ -26,6 +27,10 @@ require("blink.cmp").setup({
       dadbod = {
         name = "Dadbod",
         module = "vim_dadbod_completion.blink",
+      },
+      dbfuncs = {
+        name = "DBFuncs",
+        module = "custom.dbfuncs",
       },
     },
   },

@@ -88,6 +88,9 @@ require("custom.dbmeta")
 set("n", "<leader>Di", "<cmd>DBIntrospect<cr>", { desc = "Database: introspect connection (cache columns)" })
 set("n", "<leader>Ds", "<cmd>DBColumns<cr>", { desc = "Database: search cached columns" })
 set("n", "<leader>DT", "<cmd>DBTables<cr>", { desc = "Database: search cached schemas/tables" })
+-- SQL function completion (MySQL / Postgres) in query buffers: a blink.cmp
+-- source registered in plugins/blink-cmp.lua; this defines :DBFunctionsRefresh.
+require("custom.dbfuncs")
 -- Connection metadata (team, Cloud SQL, links, notes) — lua/custom/dbinfo.lua.
 require("custom.dbinfo")
 set("n", "<leader>Dm", "<cmd>DBInfo<cr>", { desc = "Database: connection info" })
