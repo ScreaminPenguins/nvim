@@ -54,6 +54,7 @@ vim.g.dbconn_drawer_sort = "alias"
 
 set("n", "<leader>Du", dbtab.toggle, { desc = "Database: toggle DB tab / drawer" })
 set("n", "<leader>Dn", dbtab.new_query, { desc = "Database: new query (pick alias)" })
+set("n", "<leader>DN", dbtab.new_query_current, { desc = "Database: new query on current connection" })
 set("n", "<leader>Dv", function()
 	dbtab.new_query({ split = true })
 end, { desc = "Database: new query in vsplit" })

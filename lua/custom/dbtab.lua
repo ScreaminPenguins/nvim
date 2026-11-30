@@ -24,6 +24,7 @@ local M = {}
 local RESULTS_HEIGHT = 0.35 -- fraction of the editor height
 local results = {} -- query bufnr -> result winid (DB tab only)
 local query_count = {} -- alias -> running counter for buffer names
+local last_alias -- connection of the most recent query buffer opened this session
 
 local function find_dbtab()
 	for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
@@ -222,6 +223,7 @@ function M.open_query(entry, split, body)
 		vim.cmd("botright vnew")
 	end
 
+	last_alias = entry.alias
 	query_count[entry.alias] = (query_count[entry.alias] or 0) + 1
 	local buf = vim.api.nvim_create_buf(true, false)
 	vim.bo[buf].buftype = "nofile"
@@ -287,6 +289,19 @@ function M.new_query(opts)
 			M.open_query(choice, opts.split)
 		end
 	end)
+end
+
+--- New query buffer on the "current" connection, no picker: the current
+--- buffer's (query buffer, results pane, or drawer row — as :DBInfo resolves
+--- it), else the last one a query was opened on this session. With neither
+--- (e.g. a fresh session), falls back to the new_query() picker.
+function M.new_query_current(opts)
+	opts = opts or {}
+	local entry = require("custom.dbinfo").current_entry() or (last_alias and dbconn.get(last_alias))
+	if entry then
+		return M.open_query(entry, opts.split)
+	end
+	M.new_query(opts)
 end
 
 local function drawer_win()

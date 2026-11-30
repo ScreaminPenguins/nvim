@@ -306,6 +306,8 @@ local function current_entry()
 	end
 end
 
+M.current_entry = current_entry
+
 local function with_entry(name, prompt, fn)
 	if name and name ~= "" then
 		local entry = dbconn.get(name)
