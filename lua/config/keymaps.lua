@@ -19,33 +19,48 @@ set("n", "<leader>ws", "<cmd>split<cr>", { desc = "Split Below" })
 set("n", "<leader>wd", "<C-W>c", { desc = "Close Window" })
 set("n", "<leader>wo", "<C-W>o", { desc = "Close Other Windows" })
 
-set("n", "<leader>wm", function()
-  -- Save the exact layout on maximise and restore it on toggle. `wincmd =`
-  -- can't be used to revert because it honours `winfixheight`/`winfixwidth`,
-  -- which preview windows (e.g. dadbod query results) set by default — so an
-  -- equalise would leave the results window stuck at full size. winrestcmd()'s
-  -- explicit :resize commands override winfix and restore the prior sizes.
-  if vim.t.maximized_restore then
-    vim.cmd(vim.t.maximized_restore) -- restore prior window sizes
-    vim.t.maximized_restore = nil
-  else
-    vim.t.maximized_restore = vim.fn.winrestcmd()
-    vim.cmd("wincmd |") -- maximise width
-    vim.cmd("wincmd _") -- maximise height
-  end
-end, { desc = "Toggle Maximize Window" })
+-- Toggle maximise. The prior layout is kept as per-window sizes keyed by window
+-- id (in t:maximized_restore) and put back with explicit set_width/height,
+-- which — unlike `wincmd =` — overrides `winfixheight`/`winfixwidth` (set on
+-- preview windows such as dadbod results panes). Floating windows (which-key's
+-- popup after <leader>, notifications, completion menus) are ignored, so they
+-- can't invalidate the saved layout; windows opened while maximised just take
+-- the remaining space, and closed ones are skipped.
+local function tiled_wins()
+  return vim.tbl_filter(function(w)
+    return vim.api.nvim_win_get_config(w).relative == ""
+  end, vim.api.nvim_tabpage_list_wins(0))
+end
 
--- Invalidate the saved maximise layout when the window set changes. Opening or
--- closing a window while maximised makes the stored winrestcmd() stale (it
--- references a different set of windows), so a later toggle would restore the
--- wrong sizes. Dropping it means the next <leader>wm maximises afresh instead.
-vim.api.nvim_create_autocmd({ "WinNew", "WinClosed" }, {
-  desc = "Invalidate stale maximise-window layout",
-  group = vim.api.nvim_create_augroup("maximize-window-guard", { clear = true }),
-  callback = function()
-    vim.t.maximized_restore = nil
-  end,
-})
+set("n", "<leader>wm", function()
+  local saved = vim.t.maximized_restore
+  vim.t.maximized_restore = nil
+  if saved then
+    local current = {}
+    for _, w in ipairs(tiled_wins()) do
+      current[w] = true
+    end
+    local alive = vim.tbl_filter(function(s)
+      return current[s[1]]
+    end, saved)
+    if #alive > 0 then
+      -- Two passes: in nested splits one resize can shift a neighbour already set.
+      for _ = 1, 2 do
+        for _, s in ipairs(alive) do
+          vim.api.nvim_win_set_width(s[1], s[2])
+          vim.api.nvim_win_set_height(s[1], s[3])
+        end
+      end
+      return
+    end
+    -- None of the saved windows remain: the layout was rebuilt, maximise afresh.
+  end
+  vim.t.maximized_restore = vim.tbl_map(function(w)
+    return { w, vim.api.nvim_win_get_width(w), vim.api.nvim_win_get_height(w) }
+  end, tiled_wins())
+  vim.cmd("wincmd |") -- maximise width
+  vim.cmd("wincmd _") -- maximise height
+end, { desc = "Toggle Maximize Window" })
 
 -- -----------------------------------------------------------------------------
 -- Tabs
