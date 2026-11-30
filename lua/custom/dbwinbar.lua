@@ -37,7 +37,7 @@ local function set_highlights()
 	vim.api.nvim_set_hl(0, "DbWinbarDim", { default = true, link = "Comment" })
 end
 
-local function connection_name(buf)
+function M.connection_name(buf)
 	local alias = vim.b[buf].db_alias
 	if alias then
 		return alias
@@ -67,7 +67,7 @@ end
 
 -- { name, kind, groups, prod } for a query buffer, or nil.
 local function describe(buf)
-	local name = connection_name(buf)
+	local name = M.connection_name(buf)
 	if not name then
 		local db = vim.b[buf].db
 		if type(db) ~= "string" then

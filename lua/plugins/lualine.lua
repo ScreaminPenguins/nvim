@@ -13,6 +13,22 @@ require("lualine").setup({
     lualine_c = { { "filename", path = 1 } }, -- relative path instead of filename only
     lualine_x = {
       {
+        -- dadbod: running query with live elapsed time, else the last result
+        -- (✓/✗, duration, finish time). Click to dismiss. See custom/dbstatus.lua.
+        function()
+          return require("custom.dbstatus").statusline()
+        end,
+        cond = function()
+          return package.loaded["custom.dbstatus"] ~= nil and require("custom.dbstatus").visible()
+        end,
+        color = function()
+          return require("custom.dbstatus").color()
+        end,
+        on_click = function()
+          require("custom.dbstatus").clear()
+        end,
+      },
+      {
         -- macro recording indicator ("recording @q"). noice skips the default
         -- msg_showmode message, so surface it here instead. Deferred to render
         -- time so it works regardless of noice/lualine setup order.

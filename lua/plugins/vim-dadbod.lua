@@ -70,8 +70,13 @@ require("custom.dbexport")
 -- Per-window winbar naming each query/results pane's connection; production
 -- connections get a red bar (lua/custom/dbwinbar.lua).
 require("custom.dbwinbar")
+-- Running query / last result + elapsed time in the statusline (lua/custom/dbstatus.lua,
+-- shown by plugins/lualine.lua). :DBStatusClear (or a click) dismisses the last result.
+require("custom.dbstatus")
 set("n", "<leader>De", "<cmd>DBExport<cr>", { desc = "Database: export buffer as CSV" })
 set("x", "<leader>De", ":DBExport<cr>", { desc = "Database: export selection as CSV" })
+set("n", "<leader>DE", "<cmd>DBExport!<cr>", { desc = "Database: export buffer as CSV (no header)" })
+set("x", "<leader>DE", ":DBExport!<cr>", { desc = "Database: export selection as CSV (no header)" })
 set("n", "<leader>DR", "<cmd>DBReload<cr>", { desc = "Database: reload connections" })
 set("n", "<leader>Dg", function()
 	require("custom.dbconn").pick_group()

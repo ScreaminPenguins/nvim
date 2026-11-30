@@ -4,15 +4,17 @@
 -- :DBExport [file] — re-run the current query buffer (or a line range /
 -- visual selection) against its connection (b:db) in the client's CSV mode,
 -- and write the result to a file. Works in DBUI drawer buffers and
--- <leader>Dn buffers alike.
+-- <leader>Dn buffers alike. :DBExport! [file] writes the rows without the
+-- header line.
 --
 -- Dadbod's own adapters build the base command, so connection handling
 -- (host, user, Keychain password in the URL, bq project/params) is identical
 -- to a normal :DB run; only the output-format flags are added:
---   postgres          psql -X -q --csv -v ON_ERROR_STOP=1
---   mysql / mariadb   mysql --batch (TSV), converted to CSV here
+--   postgres          psql -X -q --csv -v ON_ERROR_STOP=1   (no header: -t)
+--   mysql / mariadb   mysql --batch (TSV), converted to CSV  (no header: -N)
 --   bigquery          bq --format=csv --quiet query --max_rows=N
---   sqlite / duckdb   -csv [-header]
+--                     (no header: first line dropped here; bq has no flag)
+--   sqlite / duckdb   -csv -header                           (no header: -noheader)
 --
 -- The query runs a SECOND time. BigQuery re-runs are billed, and a statement
 -- that isn't a read (SELECT/WITH/…) repeats its side effects, so both ask for
@@ -23,7 +25,7 @@
 local M = {}
 
 M.bigquery_max_rows = 100000
-M.default_dir = vim.fn.expand("~/Downloads")
+M.default_dir = nil -- directory for the suggested file name; nil = current working directory
 M.progress_interval_ms = 15000 -- "still running" notification cadence
 
 local READ_KEYWORDS = {
@@ -70,27 +72,36 @@ end
 
 M._mysql_tsv_to_csv = mysql_tsv_to_csv -- exposed for testing
 
+-- Drop the first line (bq's header; column names never contain newlines).
+local function drop_first_line(data)
+	return (data:gsub("^[^\n]*\n?", "", 1))
+end
+
 --- argv for running `url` in CSV mode, plus a post-processing function.
---- Returns nil, err for unsupported schemes.
-local function csv_command(url)
+--- `header` false leaves out the column-name line. Returns nil, err for
+--- unsupported schemes.
+local function csv_command(url, header)
 	local scheme = url:match("^([%w+.-]+):")
 	local adapter = function(fn, ...)
 		return vim.fn["db#adapter#" .. scheme .. "#" .. fn](url, ...)
 	end
 	if scheme == "postgresql" or scheme == "postgres" then
 		scheme = "postgresql"
-		return adapter("interactive", { "-X", "-q", "--csv", "-v", "ON_ERROR_STOP=1" })
+		local args = { "-X", "-q", "--csv", "-v", "ON_ERROR_STOP=1" }
+		if not header then
+			table.insert(args, "-t")
+		end
+		return adapter("interactive", args)
 	elseif scheme == "mysql" or scheme == "mariadb" then
-		return vim.list_extend(adapter("interactive"), { "--batch" }), mysql_tsv_to_csv
+		return vim.list_extend(adapter("interactive"), header and { "--batch" } or { "--batch", "-N" }),
+			mysql_tsv_to_csv
 	elseif scheme == "bigquery" then
 		local cmd = adapter("filter") -- [bq, --project_id=…, params…, "query"]
 		local sub = table.remove(cmd)
 		vim.list_extend(cmd, { "--format=csv", "--quiet", sub, "--max_rows=" .. M.bigquery_max_rows })
-		return cmd
-	elseif scheme == "sqlite" then
-		return vim.list_extend(adapter("command"), { "-csv", "-header" })
-	elseif scheme == "duckdb" then
-		return vim.list_extend(adapter("command"), { "-csv" })
+		return cmd, not header and drop_first_line or nil
+	elseif scheme == "sqlite" or scheme == "duckdb" then
+		return vim.list_extend(adapter("command"), { "-csv", header and "-header" or "-noheader" })
 	end
 	return nil, "CSV export not supported for '" .. tostring(scheme) .. "' connections"
 end
@@ -131,14 +142,14 @@ local function needs_confirm(scheme, query)
 	return reasons
 end
 
-local function run(url, query, path, scheme)
-	local cmd, convert_or_err = csv_command(url)
+local function run(url, query, path, scheme, header)
+	local cmd, convert_or_err = csv_command(url, header)
 	if not cmd then
 		vim.notify("dbexport: " .. convert_or_err, vim.log.levels.ERROR)
 		return
 	end
 	local input = vim.fn["db#adapter#call"](url, "massage", { query }, query)
-	vim.notify("dbexport: running " .. scheme .. " query → " .. path)
+	vim.notify("dbexport: running " .. scheme .. " query → " .. path .. (header and "" or " (no header)"))
 	local started = vim.uv.now()
 	local elapsed = function()
 		return math.floor((vim.uv.now() - started) / 1000)
@@ -152,11 +163,14 @@ local function run(url, query, path, scheme)
 			vim.notify(string.format("dbexport: still running (%ds) → %s", elapsed(), path))
 		end)
 	)
+	local status = require("custom.dbstatus")
+	local run_id = status.start(connection_name(), "export")
 	vim.system(cmd, { stdin = input, text = true }, function(res)
 		vim.schedule(function()
 			timer:stop()
 			timer:close()
 			if res.code ~= 0 then
+				status.finish(run_id, "failed")
 				vim.notify(
 					string.format(
 						"dbexport: query failed after %ds (exit %d)\n%s",
@@ -175,14 +189,16 @@ local function run(url, query, path, scheme)
 			vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
 			local f, err = io.open(path, "wb")
 			if not f then
+				status.finish(run_id, "failed")
 				vim.notify("dbexport: cannot write " .. path .. ": " .. tostring(err), vim.log.levels.ERROR)
 				return
 			end
 			f:write(data)
 			f:close()
+			status.finish(run_id, "ok")
 			local _, lines = data:gsub("\n", "")
 			local note = ""
-			if scheme == "bigquery" and lines - 1 >= M.bigquery_max_rows then
+			if scheme == "bigquery" and lines - (header and 1 or 0) >= M.bigquery_max_rows then
 				note = " — hit the " .. M.bigquery_max_rows .. "-row cap, output is truncated"
 			end
 			vim.notify(string.format("dbexport: done in %ds — wrote %s (%d lines)%s", elapsed(), path, lines, note))
@@ -190,7 +206,7 @@ local function run(url, query, path, scheme)
 	end)
 end
 
---- opts: { line1, line2, range (0 = whole buffer), file }
+--- opts: { line1, line2, range (0 = whole buffer), file, header (default true) }
 function M.export(opts)
 	opts = opts or {}
 	local db = vim.b.db
@@ -198,6 +214,7 @@ function M.export(opts)
 		vim.notify("dbexport: no connection for this buffer (open one with <leader>Dn)", vim.log.levels.WARN)
 		return
 	end
+	local header = opts.header ~= false
 	local url = vim.fn["db#resolve"](db)
 	local scheme = url:match("^([%w+.-]+):") or "?"
 
@@ -219,13 +236,15 @@ function M.export(opts)
 	end
 
 	if opts.file and opts.file ~= "" then
-		run(url, query, vim.fn.expand(opts.file), scheme)
+		run(url, query, vim.fn.expand(opts.file), scheme, header)
 		return
 	end
-	local default = string.format("%s/%s-%s.csv", M.default_dir, connection_name(), os.date("%Y%m%d-%H%M%S"))
-	vim.ui.input({ prompt = "Export CSV to: ", default = default, completion = "file" }, function(path)
+	local default =
+		string.format("%s/%s-%s.csv", M.default_dir or vim.fn.getcwd(), connection_name(), os.date("%Y%m%d-%H%M%S"))
+	local prompt = header and "Export CSV to: " or "Export CSV (no header) to: "
+	vim.ui.input({ prompt = prompt, default = default, completion = "file" }, function(path)
 		if path and path ~= "" then
-			run(url, query, vim.fn.expand(path), scheme)
+			run(url, query, vim.fn.expand(path), scheme, header)
 		else
 			vim.notify("dbexport: cancelled (no file name)", vim.log.levels.WARN)
 		end
@@ -233,7 +252,13 @@ function M.export(opts)
 end
 
 vim.api.nvim_create_user_command("DBExport", function(o)
-	M.export({ line1 = o.line1, line2 = o.line2, range = o.range, file = o.args })
-end, { nargs = "?", range = true, complete = "file", desc = "Re-run query and export results as CSV" })
+	M.export({ line1 = o.line1, line2 = o.line2, range = o.range, file = o.args, header = not o.bang })
+end, {
+	nargs = "?",
+	range = true,
+	bang = true,
+	complete = "file",
+	desc = "Re-run query and export results as CSV (! = no header)",
+})
 
 return M
