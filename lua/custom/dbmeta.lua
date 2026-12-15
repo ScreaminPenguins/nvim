@@ -19,12 +19,16 @@
 --   :DBTables [query]       same, one row per schema.table (<leader>DT);
 --                           matches connection + schema.table, same keys
 --       preview lists the table's columns and when the cache was taken
+--   K (in a query buffer)   on a table name (schema.table, `quoted`, BigQuery
+--                           project.dataset.table): the same columns pop-up for
+--                           the buffer's connection. Anything else falls
+--                           through to LSP hover / the default K.
 --   I (in the DBUI drawer)  on a table: centred float with its columns/types,
 --                           from the cache, else one live query. On a
 --                           connection: its info (custom.dbinfo). q closes.
 --
 -- Cache: stdpath("cache")/dbmeta/<alias>.tsv, one row per column
--- (schema, table, column, type, nullable), first line a header with the alias
+-- (schema, table, column, type, nullable, pk 1/0), first line a header with the alias
 -- and fetch time. Schema metadata only, never credentials, but it describes
 -- prod databases, so the dir is 0700 and it lives outside the dotfiles repo.
 --
@@ -56,7 +60,10 @@ local running = {} -- alias -> true while its job is in flight
 
 local PG_SQL = [[
 SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod),
-       CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END
+       CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END,
+       CASE WHEN EXISTS (SELECT 1 FROM pg_index i
+                         WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey))
+            THEN '1' ELSE '0' END
 FROM pg_attribute a
 JOIN pg_class c ON c.oid = a.attrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -68,13 +75,15 @@ WHERE a.attnum > 0 AND NOT a.attisdropped
 ORDER BY 1, 2, a.attnum]]
 
 local MYSQL_SQL = [[
-SELECT table_schema, table_name, column_name, column_type, is_nullable
+SELECT table_schema, table_name, column_name, column_type, is_nullable,
+       IF(column_key = 'PRI', '1', '0')
 FROM information_schema.columns
 WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys'){filter}
 ORDER BY table_schema, table_name, ordinal_position]]
 
 local SQLITE_SQL = [[
-SELECT 'main', m.name, p.name, p.type, CASE WHEN p."notnull" THEN 'NO' ELSE 'YES' END
+SELECT 'main', m.name, p.name, p.type, CASE WHEN p."notnull" THEN 'NO' ELSE 'YES' END,
+       CASE WHEN p.pk > 0 THEN '1' ELSE '0' END
 FROM sqlite_master m JOIN pragma_table_info(m.name) p
 WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite\_%' ESCAPE '\'{filter}
 ORDER BY m.name, p.cid]]
@@ -90,7 +99,7 @@ local function parse_tsv(out)
 	for line in out:gmatch("[^\n]+") do
 		local f = vim.split(line, "\t", { plain = true })
 		if #f >= 5 then
-			table.insert(rows, { f[1], f[2], f[3], f[4], f[5] })
+			table.insert(rows, { f[1], f[2], f[3], f[4], f[5], f[6] or "0" })
 		end
 	end
 	return rows
@@ -103,7 +112,7 @@ local function parse_bq(out)
 	end
 	local rows = {}
 	for _, r in ipairs(data) do
-		table.insert(rows, { r.table_schema, r.table_name, r.column_name, r.data_type, r.is_nullable })
+		table.insert(rows, { r.table_schema, r.table_name, r.column_name, r.data_type, r.is_nullable, r.is_pk or "0" })
 	end
 	return rows
 end
@@ -174,11 +183,20 @@ local function command_for(entry, only)
 		local dataset = has_schema and only.schema or entry.dataset
 		local view = dataset and string.format("`%s.%s`", entry.project, dataset)
 			or string.format("`%s`.`region-%s`", entry.project, entry.region or "us")
-		local sql = "SELECT table_schema, table_name, column_name, data_type, is_nullable FROM "
+		-- Primary keys (informational in BigQuery) only exist in the
+		-- dataset-level KEY_COLUMN_USAGE view, not the region-level one.
+		local pk = dataset
+				and (" IF(EXISTS (SELECT 1 FROM " .. view .. ".INFORMATION_SCHEMA.KEY_COLUMN_USAGE k"
+					.. " WHERE k.table_schema = c.table_schema AND k.table_name = c.table_name"
+					.. " AND k.column_name = c.column_name AND ENDS_WITH(k.constraint_name, '.pk$')), '1', '0')")
+			or " '0'"
+		local sql = "SELECT c.table_schema, c.table_name, c.column_name, c.data_type, c.is_nullable,"
+			.. pk
+			.. " AS is_pk FROM "
 			.. view
-			.. ".INFORMATION_SCHEMA.COLUMNS"
-			.. (only and (" WHERE table_name = " .. lit_bs(only.table)) or "")
-			.. " ORDER BY table_schema, table_name, ordinal_position"
+			.. ".INFORMATION_SCHEMA.COLUMNS c"
+			.. (only and (" WHERE c.table_name = " .. lit_bs(only.table)) or "")
+			.. " ORDER BY c.table_schema, c.table_name, c.ordinal_position"
 		-- dadbod's argv ends in the subcommand; global flags must precede it.
 		local cmd = vim.fn["db#adapter#bigquery#filter"](dbconn.url(entry))
 		table.remove(cmd) -- "query"
@@ -740,6 +758,9 @@ local function cached_table(alias, schema, tbl)
 		else
 			local r = vim.split(line, "\t", { plain = true })
 			if r[2] == tbl and (schema == "" or r[1] == schema) then
+				if #r < 6 then
+					return nil -- cache from before the PK column: use a live query
+				end
 				table.insert(rows, r)
 			end
 		end
@@ -752,16 +773,27 @@ end
 
 --- Centred pop-up: COLUMN / TYPE / NULL, one row per column (custom.dbpopup).
 local function show_columns(t, rows, source)
-	local cells = { { "COLUMN", "TYPE", "NULL" } }
-	for _, r in ipairs(rows) do
-		table.insert(cells, { r[3], r[4] or "", r[5] == "NO" and "not null" or "" })
+	local has_pk = vim.iter(rows):any(function(r)
+		return r[6] == "1"
+	end)
+	local cells = { has_pk and { "COLUMN", "TYPE", "NULL", "KEY" } or { "COLUMN", "TYPE", "NULL" } }
+	local marks = { { 0, "Title" } }
+	for i, r in ipairs(rows) do
+		local cell = { r[3], r[4] or "", r[5] == "NO" and "not null" or "" }
+		if has_pk then
+			table.insert(cell, r[6] == "1" and "PK" or "")
+		end
+		if r[6] == "1" then
+			table.insert(marks, { i, "DiagnosticWarn" })
+		end
+		table.insert(cells, cell)
 	end
 	local name = (t.schema ~= "" and (t.schema .. ".") or "") .. t.table
 	require("custom.dbpopup").open({
 		lines = require("custom.dbpopup").columns(cells),
 		title = name,
 		footer = t.alias .. " · " .. #rows .. " columns · " .. source,
-		highlights = { { 0, "Title" } },
+		highlights = marks,
 	})
 end
 
@@ -817,6 +849,85 @@ function M.drawer_columns()
 			show_columns(t, live, "live")
 		end
 	end)
+end
+
+-- -----------------------------------------------------------------------------
+-- K in a query buffer
+-- -----------------------------------------------------------------------------
+
+--- { schema, table } for the (possibly dotted/quoted) identifier under the
+--- cursor, or nil. For a.b.c the schema is b (BigQuery: project.dataset.table).
+local function table_under_cursor()
+	local line = vim.api.nvim_get_current_line()
+	local col = vim.api.nvim_win_get_cursor(0)[2] + 1
+	local chars = "[%w_%.`\"%$%-]"
+	if not line:sub(col, col):match(chars) then
+		return nil
+	end
+	local s, e = col, col
+	while s > 1 and line:sub(s - 1, s - 1):match(chars) do
+		s = s - 1
+	end
+	while e < #line and line:sub(e + 1, e + 1):match(chars) do
+		e = e + 1
+	end
+	local parts = {}
+	for part in line:sub(s, e):gsub("[`\"]", ""):gmatch("[^%.]+") do
+		table.insert(parts, part)
+	end
+	if #parts == 0 then
+		return nil
+	end
+	return { schema = #parts >= 2 and parts[#parts - 1] or "", table = parts[#parts] }
+end
+
+--- Columns pop-up for the table under the cursor in a query buffer, on the
+--- buffer's connection. Returns false (nothing done) when there is no
+--- connection, the word isn't a known table, or introspection isn't supported,
+--- so the caller can fall back to hover. Cached columns answer synchronously;
+--- otherwise one live catalog query runs and a miss is reported then.
+function M.query_columns()
+	local entry = require("custom.dbinfo").current_entry()
+	local t = entry and table_under_cursor()
+	if not t then
+		return false
+	end
+	t.alias = entry.alias
+	local rows, fetched = cached_table(entry.alias, t.schema, t.table)
+	if rows then
+		show_columns(t, rows, "cached " .. age(fetched) .. " ago")
+		return true
+	end
+	if not command_for(entry, { schema = t.schema, table = t.table }) then
+		return false
+	end
+	local win = vim.api.nvim_get_current_win()
+	local cursor = vim.api.nvim_win_get_cursor(win)
+	run(entry, { schema = t.schema, table = t.table }, function(live, err)
+		if not live then
+			return vim.notify("dbmeta: " .. entry.alias .. ": " .. tostring(err), vim.log.levels.WARN)
+		elseif #live == 0 then
+			return vim.notify("dbmeta: '" .. t.table .. "' is not a table on " .. entry.alias, vim.log.levels.INFO)
+		end
+		if vim.api.nvim_get_current_win() == win and vim.deep_equal(vim.api.nvim_win_get_cursor(win), cursor) then
+			show_columns(t, live, "live")
+		end
+	end)
+	return true
+end
+
+--- K: table columns when on a table name in a DB query buffer, else the usual
+--- K (LSP hover when a server is attached, otherwise keywordprg).
+function M.smart_k()
+	if vim.b.db_alias or vim.b.dbui_db_key_name then
+		if M.query_columns() then
+			return
+		end
+	end
+	if #vim.lsp.get_clients({ bufnr = 0, method = "textDocument/hover" }) > 0 then
+		return vim.lsp.buf.hover({ border = "rounded" })
+	end
+	vim.cmd("normal! K")
 end
 
 vim.api.nvim_create_autocmd("FileType", {

@@ -33,7 +33,12 @@ vim.api.nvim_create_autocmd("LspAttach", {
 	group = vim.api.nvim_create_augroup("lsp-keymaps", { clear = true }),
 	callback = function(args)
     local buf = args.buf
-		vim.keymap.set("n", "K", '<cmd>lua vim.lsp.buf.hover({ border = "rounded" })<cr>', {buffer = buf, desc = "LSP: Hover" })
+		if vim.tbl_contains({ "sql", "mysql", "plsql" }, vim.bo[buf].filetype) then
+			-- DB query buffers: table columns on a table name, else hover.
+			vim.keymap.set("n", "K", function() require("custom.dbmeta").smart_k() end, {buffer = buf, desc = "Database: table columns / LSP hover" })
+		else
+			vim.keymap.set("n", "K", '<cmd>lua vim.lsp.buf.hover({ border = "rounded" })<cr>', {buffer = buf, desc = "LSP: Hover" })
+		end
 		vim.keymap.set("n", "gd", "<cmd>FzfLua lsp_definitions<cr>", {buffer = buf, desc = "Go To: Definition" })
 		vim.keymap.set("n", "gD", "<cmd>FzfLua lsp_declarations<cr>", {buffer = buf, desc = "Go To: Declaration" })
 		vim.keymap.set("n", "gi", "<cmd>FzfLua lsp_implementations<cr>", {buffer = buf, desc = "Go To: Implementation" })
